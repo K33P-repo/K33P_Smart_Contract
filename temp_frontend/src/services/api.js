@@ -66,11 +66,48 @@ const realApiService = {
   fetchUtxos: async (phoneHash) => {
     return apiClient.get(`/utxo/fetch/${phoneHash}`);
   },
-  refund: async (refundData) => {
-    return apiClient.post('/utxo/refund', refundData);
+  refund: async (refundData, walletApi) => {
+    if (!walletApi?.signTx || !walletApi?.submitTx) {
+      throw new Error('Connect a CIP-30 Cardano wallet to authorize this refund');
+    }
+
+    const preparedResponse = await apiClient.post('/utxo/refund', refundData);
+    const prepared = preparedResponse.data?.data;
+    if (!prepared?.txCbor || !prepared?.network) {
+      throw new Error('Backend did not return a prepared refund transaction');
+    }
+
+    const expectedNetworkId = prepared.network === 'Mainnet' ? 1 : 0;
+    if (await walletApi.getNetworkId() !== expectedNetworkId) {
+      throw new Error(`Connect a ${prepared.network} wallet before signing this refund`);
+    }
+
+    const signedTx = await walletApi.signTx(prepared.txCbor, true);
+    const txHash = await walletApi.submitTx(signedTx);
+    return apiClient.post('/utxo/refund/confirm', { ...refundData, txHash });
   },
-  getUserUtxos: async () => {
-    return apiClient.get('/utxo/user');
+  deposit: async (ownerAddress, walletApi) => {
+    if (!walletApi?.signTx || !walletApi?.submitTx) {
+      throw new Error('Connect a CIP-30 Cardano wallet to authorize this deposit');
+    }
+
+    const preparedResponse = await apiClient.post('/utxo/deposit/prepare', { ownerAddress });
+    const prepared = preparedResponse.data?.data;
+    if (!prepared?.txCbor || !prepared?.network) {
+      throw new Error('Backend did not return a prepared inline-datum deposit transaction');
+    }
+
+    const expectedNetworkId = prepared.network === 'Mainnet' ? 1 : 0;
+    if (await walletApi.getNetworkId() !== expectedNetworkId) {
+      throw new Error(`Connect a ${prepared.network} wallet before signing this deposit`);
+    }
+
+    const signedTx = await walletApi.signTx(prepared.txCbor, true);
+    const txHash = await walletApi.submitTx(signedTx);
+    return apiClient.post('/utxo/deposit/confirm', { ownerAddress, txHash });
+  },
+  getUserUtxos: async (ownerAddress) => {
+    return apiClient.get('/utxo/user', { params: { ownerAddress } });
   },
   
   // Health check

@@ -13,6 +13,7 @@ const Navbar = () => {
       <div className="navbar-links">
         {currentUser ? (
           <>
+            <Link to="/deposit">Deposit</Link>
             <Link to="/refund">Refund</Link>
             <button 
               className="navbar-link-button" 

@@ -4,7 +4,10 @@
   "description": "K33P Smart Contract Deployment",
   "main": "deploy.ts",
   "scripts": {
-    "deploy": "tsx deploy.ts",
+    "deploy": "tsx deploy.ts --address-only",
+    "deploy:address": "tsx deploy.ts --address-only",
+    "deploy:preprod": "NETWORK=Preprod tsx deploy.ts --address-only",
+    "deploy:mainnet": "NETWORK=Mainnet tsx deploy.ts --address-only",
     "deploy:watch": "tsx watch deploy.ts",
     "build": "tsc",
     "start": "node dist/deploy.js",
@@ -17,8 +20,6 @@
     "lint": "tsc --noEmit --strict",
     "clean": "rm -rf node_modules package-lock.json dist",
     "fresh-install": "npm run clean && npm install",
-    
-    
     "deposit-address": "tsx signup.ts deposit-address",
     "record-signup": "tsx signup.ts record-signup",
     "process-signup": "tsx signup.ts process-signup",
@@ -27,18 +28,18 @@
     "pending-signups": "tsx signup.ts pending-signups",
     "pending-refunds": "tsx signup.ts pending-refunds",
     "status": "tsx signup.ts status",
-    
     "setup": "npm install && echo '✅ Setup complete! Use npm run deposit-address to start'"
   },
   "dependencies": {
-    "lucid-cardano": "^0.10.7",
-    "dotenv": "^16.4.5"
+    "@lucid-evolution/lucid": "0.8.9",
+    "dotenv": "^16.4.5",
+    "lucid-cardano": "^0.10.7"
   },
   "type": "module",
   "devDependencies": {
-    "typescript": "^5.6.0",
+    "@types/node": "^22.0.0",
     "tsx": "^4.19.0",
-    "@types/node": "^22.0.0"
+    "typescript": "^5.6.0"
   },
   "engines": {
     "node": ">=18.0.0",

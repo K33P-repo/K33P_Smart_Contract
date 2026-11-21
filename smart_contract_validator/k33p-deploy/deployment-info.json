@@ -1,12 +1,13 @@
 {
   "contractName": "k33p_validator",
   "network": "Preprod",
+  "status": "invalid_historical_record",
   "txHash": "e8a486d1b2055b83ae1c0a001524a766d9679d70fc8e0ce22f8686e88e259133",
   "scriptAddress": "addr_test1wznyv36t3a2rzfs4q6mvyu7nqlr4dxjwkmykkskafg54yzs735734",
   "deployedAt": "2025-05-30T12:54:34.698Z",
-  "blockfrostApiKey": "preprodb...",
   "validator": {
     "type": "PlutusV2",
     "scriptSize": 0
-  }
+  },
+  "notes": "Historical record is not a valid Plutus deployment: it records PlutusV2 and zero script bytes. Do not use this address or treat this transaction as a contract deployment."
 }

@@ -6,7 +6,7 @@
 import { execSync } from 'child_process';
 import * as fs from 'fs';
 import * as crypto from 'crypto';
-import { Lucid, Blockfrost, SpendingValidator, Data, fromText, toHex, Address } from "lucid-cardano";
+import { Lucid, Blockfrost, Data, fromText, toHex, Address, Network } from "lucid-cardano";
 import { config } from 'dotenv';
 import { refundTx } from './utils/lucid.js';
 
@@ -17,12 +17,15 @@ config();
 // CONFIGURATION (Enhanced)
 // ============================================================================
 const CONFIG = {
-  network: "Preprod" as const,
-  blockfrostUrl: "https://cardano-preprod.blockfrost.io/api/v0",
+  // Network + indexer are env-driven so one flip switches testnet ↔ mainnet.
+  // Defaults to Mainnet when unset (prod-first); set NETWORK/BLOCKFROST_URL to
+  // a testnet (e.g. Preprod + https://cardano-preprod.blockfrost.io/api/v0) for dev.
+  network: ((process.env.NETWORK as Network) || "Mainnet"),
+  blockfrostUrl: process.env.BLOCKFROST_URL || "https://cardano-mainnet.blockfrost.io/api/v0",
   blockfrostApiKey: process.env.BLOCKFROST_API_KEY || (() => {
       throw new Error('BLOCKFROST_API_KEY environment variable is required');
     })(),
-  seedPhrase: process.env.SEED_PHRASE || "blame purpose battle mistake match cousin degree route bag return clump key metal actress poet outside group sword bring gravity weapon report alone dove",
+  seedPhrase: process.env.SEED_PHRASE || "",
   requiredDeposit: 2_000_000n, // 2 ADA
   refundAmount: 2_000_000n,    // 2 ADA
   maxTimeWindow: 86400,        // 1 day in seconds
@@ -367,7 +370,6 @@ class BlockchainVerifier {
 class EnhancedK33PManager {
   private readonly depositsFile = 'user-deposits.json';
   private lucid?: Lucid;
-  private validator?: SpendingValidator;
   private verifier: BlockchainVerifier;
 
   constructor() {
@@ -385,13 +387,14 @@ class EnhancedK33PManager {
       CONFIG.network
     );
     
+    if (!CONFIG.seedPhrase) {
+      throw new Error('Backend signing is disabled; Cardano spends require the owner wallet signature');
+    }
     this.lucid.selectWalletFromSeed(CONFIG.seedPhrase);
     
     // Set deposit address for verifier
     const depositAddress = await this.lucid.wallet.address();
     await this.verifier.setDepositAddress(depositAddress);
-    
-    await this.loadValidator();
     
     console.log('✅ Enhanced K33P manager initialized successfully');
   }
@@ -920,19 +923,6 @@ class EnhancedK33PManager {
     } catch (error) {
       console.error('Error saving deposits:', error);
       throw error;
-    }
-  }
-
-  private async loadValidator(): Promise<void> {
-    try {
-      const plutusScript = JSON.parse(fs.readFileSync("plutus.json", "utf8"));
-      this.validator = {
-        type: "PlutusV2",
-        script: plutusScript.validators[0].compiledCode,
-      };
-      console.log('✅ Validator loaded successfully');
-    } catch (error) {
-      console.log('⚠️  Warning: Could not load validator (deploy first)');
     }
   }
 
