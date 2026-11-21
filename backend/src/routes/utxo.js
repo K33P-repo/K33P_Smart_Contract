@@ -2,11 +2,46 @@
 import express from 'express';
 import { verifyToken } from '../middleware/auth.js';
 import { hashPhone } from '../utils/hash.js';
-import { fetchUtxos, refundTx } from '../utils/lucid.js';
+import {
+  fetchUtxos,
+  fetchOwnerUtxos,
+  normalizeCardanoAddress,
+  prepareOwnerDepositTx,
+  confirmOwnerDepositTx,
+  prepareRefundTx,
+  confirmRefundTx
+} from '../utils/lucid.js';
 import * as iagon from '../utils/iagon.js';
-import { K33PError, ErrorCodes, asyncHandler, ResponseUtils } from '../middleware/error-handler.js';
+import { storageService } from '../services/storage-abstraction.js';
+import { K33PError, ErrorCodes, SuccessCodes, asyncHandler, ResponseUtils } from '../middleware/error-handler.js';
 
 const router = express.Router();
+
+async function getAuthorizedOwnerAddress(userId, addressInput) {
+  if (typeof addressInput !== 'string' || !addressInput.trim()) {
+    throw new K33PError(ErrorCodes.VALIDATION_ERROR, 'A CIP-30 owner address is required');
+  }
+  const result = await storageService.findUser({ userId });
+  if (!result.success || !result.data) {
+    throw new K33PError(ErrorCodes.USER_NOT_FOUND, 'User not found');
+  }
+
+  const requestedAddress = normalizeCardanoAddress(addressInput);
+  const registeredAddresses = [
+    result.data.walletAddress,
+    result.data.senderWalletAddress
+  ].filter(Boolean).map((address) => {
+    try {
+      return normalizeCardanoAddress(address);
+    } catch {
+      return null;
+    }
+  });
+  if (!registeredAddresses.includes(requestedAddress)) {
+    throw new K33PError(ErrorCodes.UNAUTHORIZED, 'Connected wallet does not match the account wallet');
+  }
+  return requestedAddress;
+}
 
 /**
  * @route GET /api/utxo/fetch/:phoneHash
@@ -34,43 +69,83 @@ router.get('/fetch/:phoneHash', verifyToken, async (req, res) => {
  * @access Private
  */
 router.post('/refund', verifyToken, asyncHandler(async (req, res) => {
-  const { utxo, ownerAddress, zkProof } = req.body;
+  const { utxo, ownerAddress } = req.body;
   
   if (!utxo || !ownerAddress) {
     throw new K33PError(ErrorCodes.VALIDATION_ERROR, 'Missing required fields: utxo and ownerAddress');
   }
   
-  // Check if user is authorized to refund this UTXO
-  const user = await iagon.findUserById(req.user.id);
-  if (!user) {
-    throw new K33PError(ErrorCodes.USER_NOT_FOUND, 'User not found');
-  }
-  
-  // Verify that the UTXO belongs to the user
-  const scriptUtxo = await iagon.findScriptUtxo({ txHash: utxo.txHash, outputIndex: utxo.outputIndex });
-  if (!scriptUtxo || scriptUtxo.userId !== user.id) {
-    throw new K33PError(ErrorCodes.UNAUTHORIZED, 'Unauthorized to refund this UTXO');
-  }
-  
-  // Require ZK proof for refund
-  if (!zkProof) {
-    throw new K33PError(ErrorCodes.VALIDATION_ERROR, 'Missing ZK proof');
-  }
-  if (!zkProof.isValid) {
-    throw new K33PError(ErrorCodes.INVALID_ZK_PROOF, 'Invalid ZK proof');
-  }
-  
+  const authorizedOwner = await getAuthorizedOwnerAddress(req.user.userId || req.user.id, ownerAddress);
+
   try {
-    // Issue refund
-    const txHash = await refundTx(ownerAddress, utxo);
-    // Update UTXO status in Iagon
-    await iagon.updateScriptUtxo(scriptUtxo.id, { refunded: true, refundTxHash: txHash });
-    
-    ResponseUtils.success(res, { txHash }, 'Refund issued successfully');
+    const prepared = await prepareRefundTx(authorizedOwner, utxo);
+    ResponseUtils.success(
+      res,
+      SuccessCodes.OPERATION_SUCCESS,
+      prepared,
+      'Refund transaction prepared. Sign it with the owner Cardano wallet to authorize the spend.'
+    );
   } catch (error) {
-    console.error('Refund transaction error:', error);
-    throw new K33PError(ErrorCodes.REFUND_FAILED, 'Failed to process refund transaction');
+    console.error('Refund preparation error:', error);
+    throw new K33PError(ErrorCodes.REFUND_FAILED, error instanceof Error ? error.message : 'Failed to prepare refund');
   }
+}));
+
+router.post('/refund/confirm', verifyToken, asyncHandler(async (req, res) => {
+  const { utxo, ownerAddress, txHash } = req.body;
+  if (!utxo || !ownerAddress || !txHash) {
+    throw new K33PError(ErrorCodes.VALIDATION_ERROR, 'Missing required fields: utxo, ownerAddress, txHash');
+  }
+
+  const authorizedOwner = await getAuthorizedOwnerAddress(req.user.userId || req.user.id, ownerAddress);
+
+  try {
+    await confirmRefundTx(txHash, authorizedOwner, utxo);
+    ResponseUtils.success(res, SuccessCodes.OPERATION_SUCCESS, { txHash }, 'Owner-signed refund confirmed');
+  } catch (error) {
+    console.error('Refund confirmation error:', error);
+    throw new K33PError(ErrorCodes.REFUND_FAILED, error instanceof Error ? error.message : 'Failed to confirm refund');
+  }
+}));
+
+router.post('/deposit/prepare', verifyToken, asyncHandler(async (req, res) => {
+  if (process.env.ENABLE_CARDANO_DEPOSITS !== 'true') {
+    return res.status(503).json({
+      success: false,
+      message: 'Cardano deposits are disabled until the Preprod round trip is verified.',
+    });
+  }
+  const ownerAddress = await getAuthorizedOwnerAddress(
+    req.user.userId || req.user.id,
+    req.body?.ownerAddress,
+  );
+  const prepared = await prepareOwnerDepositTx(ownerAddress);
+  ResponseUtils.success(
+    res,
+    SuccessCodes.OPERATION_SUCCESS,
+    prepared,
+    'Owner-refundable 2 ADA deposit prepared. Sign it with the connected Cardano wallet.',
+  );
+}));
+
+router.post('/deposit/confirm', verifyToken, asyncHandler(async (req, res) => {
+  if (process.env.ENABLE_CARDANO_DEPOSITS !== 'true') {
+    return res.status(503).json({
+      success: false,
+      message: 'Cardano deposits are disabled until the Preprod round trip is verified.',
+    });
+  }
+  const ownerAddress = await getAuthorizedOwnerAddress(
+    req.user.userId || req.user.id,
+    req.body?.ownerAddress,
+  );
+  const result = await confirmOwnerDepositTx(req.body?.txHash, ownerAddress);
+  ResponseUtils.success(
+    res,
+    SuccessCodes.OPERATION_SUCCESS,
+    result,
+    'Owner-refundable inline-datum deposit confirmed on-chain.',
+  );
 }));
 
 /**
@@ -105,8 +180,8 @@ router.post('/track', verifyToken, async (req, res) => {
  */
 router.get('/user', verifyToken, async (req, res) => {
   try {
-    // Get all UTXOs for the current user
-    const utxos = await iagon.findScriptUtxos({ userId: req.user.id });
+    const ownerAddress = await getAuthorizedOwnerAddress(req.user.userId || req.user.id, req.query.ownerAddress);
+    const utxos = await fetchOwnerUtxos(ownerAddress);
     res.status(200).json(utxos);
   } catch (error) {
     console.error('Get user UTXOs error:', error);
@@ -120,58 +195,10 @@ router.get('/user', verifyToken, async (req, res) => {
  * @access Private
  */
 router.post('/deposit', verifyToken, async (req, res) => {
-  try {
-    const { amount, walletAddress, txHash, outputIndex } = req.body;
-    
-    if (!amount || !walletAddress) {
-      return ResponseUtils.error(res, ErrorCodes.MISSING_REQUIRED_FIELDS, null, 'Missing required fields: amount and walletAddress are required');
-    }
-
-    // Validate amount
-    if (isNaN(amount) || amount <= 0) {
-      return ResponseUtils.error(res, ErrorCodes.INVALID_INPUT, null, 'Invalid amount: must be a positive number');
-    }
-
-    // Get user information
-    const user = await iagon.findUserById(req.user.id);
-    if (!user) {
-      return ResponseUtils.error(res, ErrorCodes.USER_NOT_FOUND);
-    }
-
-    // Create deposit record
-    const deposit = {
-      userId: req.user.id,
-      amount: parseFloat(amount),
-      walletAddress,
-      txHash: txHash || `tx_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-      outputIndex: outputIndex || 0,
-      status: 'pending',
-      createdAt: new Date().toISOString()
-    };
-
-    // Store deposit in Iagon (simulated)
-    const depositRecord = await iagon.createScriptUtxo({
-      txHash: deposit.txHash,
-      outputIndex: deposit.outputIndex,
-      datum: JSON.stringify(deposit),
-      userId: req.user.id,
-      refunded: false
-    });
-
-    res.status(201).json({ 
-      success: true,
-      message: 'Deposit created successfully',
-      data: {
-        depositId: depositRecord.id,
-        txHash: deposit.txHash,
-        amount: deposit.amount,
-        status: deposit.status
-      }
-    });
-  } catch (error) {
-    console.error('Deposit error:', error);
-    return ResponseUtils.error(res, ErrorCodes.SERVER_ERROR, error, 'Failed to create deposit');
-  }
+  res.status(410).json({
+    success: false,
+    message: 'This legacy endpoint only created simulated deposit records. Use /api/utxo/deposit/prepare and /api/utxo/deposit/confirm.',
+  });
 });
 
 /**

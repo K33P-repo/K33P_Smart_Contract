@@ -6,6 +6,7 @@ import Home from './pages/Home';
 import Signup from './pages/Signup';
 import Signin from './pages/Signin';
 import Refund from './pages/Refund';
+import Deposit from './pages/Deposit';
 import NotFound from './pages/NotFound';
 import { AuthProvider } from './context/AuthContext';
 import PrivateRoute from './components/PrivateRoute';
@@ -24,13 +25,21 @@ function App() {
                 <Route path="/" element={<Home />} />
                 <Route path="/signup" element={<Signup />} />
                 <Route path="/signin" element={<Signin />} />
-                <Route 
-                  path="/refund" 
+                <Route
+                  path="/refund"
                   element={
                     <PrivateRoute>
                       <Refund />
                     </PrivateRoute>
-                  } 
+                  }
+                />
+                <Route
+                  path="/deposit"
+                  element={
+                    <PrivateRoute>
+                      <Deposit />
+                    </PrivateRoute>
+                  }
                 />
                 <Route path="*" element={<NotFound />} />
               </Routes>

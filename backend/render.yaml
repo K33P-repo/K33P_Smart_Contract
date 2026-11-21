@@ -14,8 +14,19 @@ services:
         value: https://k33p-backend.onrender.com
       - key: RENDER_EXTERNAL_URL
         value: k33p-backend.onrender.com
+      # Cardano L1 (Plutus) deposit/refund contract — MAINNET.
+      - key: NETWORK
+        value: Mainnet
+      - key: BLOCKFROST_URL
+        value: https://cardano-mainnet.blockfrost.io/api/v0
       - key: BLOCKFROST_API_KEY
-        sync: false
+        sync: false # MAINNET Blockfrost key (prefix "mainnet..."); set in the Render dashboard
+      - key: SCRIPT_ADDRESS
+        value: addr1w8y3y8a7v5yz5qh8yel790earax4r0a7sj7c2pw8p5aklyg84uu0s
+      - key: DEPOSIT_ADDRESS
+        value: addr1w8y3y8a7v5yz5qh8yel790earax4r0a7sj7c2pw8p5aklyg84uu0s
+      - key: ENABLE_CARDANO_DEPOSITS
+        value: "false" # Fail closed pending credential rotation, app testing, and proof policy
       - key: ADMIN_API_KEY
         sync: false
     healthCheckPath: /api/health

@@ -8,14 +8,12 @@ use aiken/primitive/bytearray
 use aiken/primitive/string
 use cardano/address.{Address, Credential}
 use cardano/assets
-use cardano/transaction.{Output, OutputReference, Transaction}
+use cardano/transaction.{Output, OutputReference, Transaction, find_input}
 
 // Protocol Constants
 const min_lovelace: Int = 2_000_000
 
 const refund_amount: Int = 2_000_000
-
-const phone_hash_length: Int = 32
 
 const proof_length: Int = 64
 
@@ -108,23 +106,43 @@ fn get_finite_value(bound: IntervalBound<Int>) -> Option<Int> {
   }
 }
 
+fn timestamp_within_window(
+  lower_seconds: Int,
+  upper_seconds: Int,
+  timestamp: Int,
+) -> Bool {
+  let validity_window = upper_seconds - lower_seconds
+  validity_window <= max_time_window && validity_window >= 0 && timestamp <= lower_seconds
+}
+
 fn validate_timing(tx: Transaction, expected_timestamp: Int) -> Bool {
   let lower = get_finite_value(tx.validity_range.lower_bound)
   let upper = get_finite_value(tx.validity_range.upper_bound)
   when (lower, upper) is {
-    (Some(l), Some(u)) -> {
-      let time_window = u - l
-      time_window <= max_time_window && time_window >= 0 && expected_timestamp >= l && expected_timestamp <= u
-    }
+    // Ledger validity bounds are POSIX milliseconds; stored timestamps are seconds.
+    (Some(l), Some(u)) ->
+      timestamp_within_window(l / 1000, u / 1000, expected_timestamp)
     _ -> False
   }
 }
 
-// Validators
-fn validate_phone_hash(phone_hash: ByteArray) -> Bool {
-  bytearray.length(phone_hash) == phone_hash_length && phone_hash != #""
+test recent_timestamp_is_valid() {
+  timestamp_within_window(100, 120, 100)
 }
 
+test future_timestamp_is_invalid() {
+  !timestamp_within_window(100, 120, 121)
+}
+
+test old_timestamp_remains_refundable() {
+  timestamp_within_window(100_000, 100_020, 100)
+}
+
+test overly_wide_validity_range_is_invalid() {
+  !timestamp_within_window(100, 100 + max_time_window + 1, 100)
+}
+
+// Validators
 fn validate_zk_proof(proof: ByteArray) -> Bool {
   bytearray.length(proof) == proof_length && proof != #""
 }
@@ -139,10 +157,6 @@ fn validate_refund_reason(reason: String) -> Bool {
   let reason_bytes = string.to_bytearray(reason)
   let len = bytearray.length(reason_bytes)
   len > 0 && len <= max_reason_length && reason_bytes != #""
-}
-
-fn validate_auth_data(data: AuthData) -> Bool {
-  validate_phone_hash(data.phone_hash) && data.created_at > 0 && data.created_at < 2147483647
 }
 
 fn validate_signup_data(data: SignupDatumValue) -> Bool {
@@ -191,35 +205,58 @@ fn validate_signup_refund(tx: Transaction, wallet: Address) -> Bool {
   paid_input && refunded_output
 }
 
+fn validate_script_refund(
+  tx: Transaction,
+  own_ref: OutputReference,
+  wallet: Address,
+  amount: Int,
+) -> Bool {
+  let script_input_valid =
+    when find_input(tx.inputs, own_ref) is {
+      Some(input) -> {
+        let amount_matches = get_lovelace_amount(input.output) == amount
+        let assets_returned =
+          list.any(
+            tx.outputs,
+            fn(output) {
+              output.address == wallet && output.value == input.output.value
+            },
+          )
+        amount_matches && assets_returned
+      }
+      None -> False
+    }
+  script_input_valid
+}
+
 // Main Validation Branches
 fn validate_auth_redeemer_spend(
-  datum: AuthDatum,
-  redeemer: AuthRedeemer,
-  tx: Transaction,
+  _datum: AuthDatum,
+  _redeemer: AuthRedeemer,
+  _tx: Transaction,
 ) -> Bool {
-  when redeemer is {
-    StoreAuthData { auth_data, signature: _ } ->
-      validate_auth_data(auth_data) && validate_timing(tx, auth_data.created_at) && datum.is_active && datum.version > 0
-
-    UpdateAuthData { auth_data, signature: _ } ->
-      validate_auth_data(auth_data) && validate_timing(tx, auth_data.created_at) && datum.is_active && datum.version > 0 && auth_data.created_at >= datum.auth_data.created_at
-
-    DeactivateAuthData { signature: _ } ->
-      validate_timing(tx, datum.auth_data.created_at) && datum.is_active
-  }
+  // AuthDatum contains no owner credential, so spending it cannot be authorized safely.
+  False
 }
 
 fn validate_identity_redeemer_spend(
   datum: IdentityDatum,
   redeemer: IdentityRedeemer,
   tx: Transaction,
+  own_ref: OutputReference,
 ) -> Bool {
   when (datum, redeemer) is {
     (SignupDatum(signup_data), ProcessSignup { signature: _ }) -> {
       let signup_valid = validate_signup_data(signup_data)
       let timing_valid = validate_timing(tx, signup_data.timestamp)
       let auth_valid = validate_wallet_authorization(signup_data.wallet, tx)
-      let refund_valid = validate_signup_refund(tx, signup_data.wallet)
+      let refund_valid =
+        validate_signup_refund(tx, signup_data.wallet) && validate_script_refund(
+          tx,
+          own_ref,
+          signup_data.wallet,
+          refund_amount,
+        )
 
       signup_valid && timing_valid && auth_valid && refund_valid
     }
@@ -228,7 +265,12 @@ fn validate_identity_redeemer_spend(
       validate_refund_data(refund_data) && validate_timing(
         tx,
         refund_data.timestamp,
-      ) && validate_wallet_authorization(refund_data.wallet, tx)
+      ) && validate_wallet_authorization(refund_data.wallet, tx) && validate_script_refund(
+        tx,
+        own_ref,
+        refund_data.wallet,
+        refund_data.refund_amount,
+      )
 
     (DeleteDatum(delete_data), ProcessDeletion { signature: _ }) ->
       validate_delete_data(delete_data) && validate_timing(
@@ -249,7 +291,7 @@ validator k33p_validator {
   spend(
     datum: Option<K33pDatum>,
     redeemer: K33pRedeemer,
-    _utxo: OutputReference,
+    own_ref: OutputReference,
     ctx: Transaction,
   ) {
     validate_outputs(ctx) && when datum is {
@@ -266,6 +308,7 @@ validator k33p_validator {
               identity_datum,
               identity_redeemer,
               ctx,
+              own_ref,
             )
 
           _ -> False

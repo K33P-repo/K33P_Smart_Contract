@@ -251,7 +251,13 @@ router.post('/change/request',
         });
       } else {
         // Onchain verification - provide deposit address
-        const depositAddress = process.env.DEPOSIT_ADDRESS || 'addr_test1...';
+        const depositAddress = process.env.PHONE_VERIFICATION_DEPOSIT_ADDRESS;
+        if (process.env.ENABLE_CARDANO_DEPOSITS !== "true" || !depositAddress) {
+          return res.status(503).json({
+            success: false,
+            message: 'On-chain phone verification is disabled until a dedicated verification address and flow are configured'
+          });
+        }
         const requiredAmount = '2000000'; // 2 ADA in lovelace
         
         res.json({

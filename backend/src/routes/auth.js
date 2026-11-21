@@ -7,7 +7,12 @@ import { createRateLimiter } from '../middleware/rate-limiter.js';
 import { K33PError, ErrorCodes, SuccessCodes, asyncHandler, ResponseUtils } from '../middleware/error-handler.js';
 import { hashPhone, hashBiometric, hashPasskey } from '../utils/hash.js';
 import { generateZkCommitment, generateZkProof, verifyZkProof as verifyZkProofUtil } from '../utils/zk.js';
-import { signupTxBuilder } from '../utils/lucid.js';
+import {
+  verifyLoginForUser,
+  enqueueIdentityRegistration,
+  getIdentityRegistrationStatus,
+  checkIdentityRegisteredForUser,
+} from '../services/nok-service.js';
 import * as iagon from '../utils/iagon.js';
 import { storageService } from '../services/storage-abstraction.js';
 import { dbService } from '../database/service.js';
@@ -1161,6 +1166,17 @@ async function handleSignup(req, res, defaultVerificationMethod = null, defaultB
         // Don't fail signup if ZK proof storage fails
       }
 
+      // Register the commitment on-chain (Midnight) so a later login can be
+      // verified with a real ZK proof. This is the authoritative identity
+      // record; the DB row above is a cache/audit copy.
+      //
+      // NOT awaited: on mainnet the proof + block inclusion take 1–5 minutes,
+      // far beyond the HTTP proxy timeout. The write is queued (serialized
+      // through the single operator wallet) and the response goes out now.
+      // Poll GET /api/auth/identity-status/:userId to see when it lands.
+      const identityRegistration = enqueueIdentityRegistration(newUser.user_id, zkCommitment);
+      console.log('Identity commitment registration queued on Midnight for new user');
+
       console.log('Generating JWT token for new user...');
       const token = jwt.sign(
         {
@@ -1189,6 +1205,7 @@ async function handleSignup(req, res, defaultVerificationMethod = null, defaultB
         verificationMethod,
         authMethods: authMethods,
         zkCommitment: zkCommitment,
+        identityRegistration: identityRegistration.state,
         requiresDeposit: verificationMethod === 'phone',
         depositAddress: finalUserAddress,
         authDetails: {
@@ -1335,10 +1352,20 @@ router.post('/login', verifyZkProof, async (req, res) => {
     if (!user) {
       return ResponseUtils.error(res, ErrorCodes.USER_NOT_FOUND);
     }
-    // Verify ZK proof (simulated)
-    if (user.zkCommitment !== commitment) {
-      return ResponseUtils.error(res, ErrorCodes.ZK_PROOF_INVALID);
+
+    // Verify the ZK proof for real: produce a Midnight proof that the supplied
+    // commitment matches the one registered on-chain for this user at signup.
+    const loginUserId = user.user_id || user.userId || user.id;
+    try {
+      const verification = await verifyLoginForUser(loginUserId, commitment);
+      if (!verification?.verified) {
+        return ResponseUtils.error(res, ErrorCodes.ZK_PROOF_INVALID);
+      }
+    } catch (zkErr) {
+      console.error('On-chain ZK login verification failed:', zkErr);
+      return ResponseUtils.error(res, ErrorCodes.ZK_PROOF_INVALID, null, 'ZK login verification failed');
     }
+
     // Generate JWT token
     const token = jwt.sign(
       { id: user.id, walletAddress: user.walletAddress },
@@ -1525,13 +1552,30 @@ router.get('/me', verifyToken, async (req, res) => {
 });
 
 // Initialize Blockfrost API
+const cardanoNetwork = process.env.NETWORK || 'Mainnet';
+const blockfrostNetworks = {
+  Mainnet: 'mainnet',
+  Preprod: 'preprod',
+  Preview: 'preview'
+};
+const blockfrostKeyPrefixes = {
+  Mainnet: 'mainnet',
+  Preprod: 'preprod',
+  Preview: 'preview'
+};
+if (!blockfrostNetworks[cardanoNetwork]) {
+  throw new Error(`Unsupported Cardano NETWORK: ${cardanoNetwork}`);
+}
 if (!process.env.BLOCKFROST_API_KEY) {
   throw new Error('BLOCKFROST_API_KEY environment variable is required');
+}
+if (!process.env.BLOCKFROST_API_KEY.startsWith(blockfrostKeyPrefixes[cardanoNetwork])) {
+  throw new Error(`BLOCKFROST_API_KEY must be a ${cardanoNetwork} project key`);
 }
 
 const blockfrost = new BlockFrostAPI({
   projectId: process.env.BLOCKFROST_API_KEY,
-  network: 'preprod'
+  network: blockfrostNetworks[cardanoNetwork]
 });
 
 // Initialize cache with 5 minute TTL
@@ -1680,152 +1724,16 @@ async function verify2AdaTransaction(walletAddress) {
   }
 }
 
-async function verify2AdaDeposit(senderWalletAddress) {
-  // Check cache first
-  const cacheKey = `deposit_${senderWalletAddress}`;
-  const cachedResult = walletCache.get(cacheKey);
-  if (cachedResult !== undefined) {
-    return cachedResult;
-  }
-
-  try {
-    const scriptAddress = process.env.SCRIPT_ADDRESS;
-    if (!scriptAddress) {
-      console.error('SCRIPT_ADDRESS not configured');
-      return false;
-    }
-
-    console.log('Checking transactions from:', senderWalletAddress);
-    console.log('To script address:', scriptAddress);
-
-    // Query recent transactions from the sender wallet
-    const transactions = await blockfrost.addressesTransactions(senderWalletAddress, {
-      count: 20, // Check last 20 transactions
-      order: 'desc'
-    });
-
-    console.log(`Found ${transactions.length} transactions to check`);
-
-    // Check each transaction for 2 ADA deposit to script address
-    for (const tx of transactions) {
-      const txDetails = await blockfrost.txs(tx.tx_hash);
-
-      // Check if this transaction has an input from sender wallet
-      const hasInputFromSender = txDetails.inputs.some(
-        input => input.address === senderWalletAddress
-      );
-
-      // Check if this transaction has exactly 2 ADA output to script address
-      const hasOutputToScript = txDetails.outputs.some(
-        output => output.address === scriptAddress &&
-          output.amount.some(asset =>
-            asset.unit === 'lovelace' &&
-            BigInt(asset.quantity) === 2000000n // 2 ADA in lovelace
-          )
-      );
-
-      if (hasInputFromSender && hasOutputToScript) {
-        console.log('Valid 2 ADA deposit found, tx hash:', tx.tx_hash);
-        // Cache positive result for 10 minutes
-        walletCache.set(cacheKey, true, 600);
-        return true;
-      }
-    }
-
-    console.log('No valid 2 ADA deposit found');
-    // Cache negative result for 2 minutes (shorter cache for negative results)
-    walletCache.set(cacheKey, false, 120);
-    return false;
-  } catch (error) {
-    console.error('Blockchain query error for deposit verification:', error);
-    return false;
-  }
-}
-
 /**
  * @route POST /api/auth/verify-deposit
- * @desc Verify 2 ADA deposit and initiate refund
+ * @desc Disabled legacy deposit verifier; only tested owner-signed inline-datum deposits may be enabled
  * @access Private
  */
-router.post('/verify-deposit', verifyToken, async (req, res) => {
-  try {
-    const { senderWalletAddress } = req.body;
-    const userId = req.user.id;
-
-    console.log('=== DEPOSIT VERIFICATION START ===');
-    console.log('User ID:', userId);
-    console.log('Sender wallet address:', senderWalletAddress);
-
-    if (!senderWalletAddress) {
-      return ResponseUtils.error(res, ErrorCodes.WALLET_ADDRESS_REQUIRED);
-    }
-
-    // Get user data
-    const userResult = await storageService.findUser({ userId });
-    if (!userResult.success || !userResult.data) {
-      return ResponseUtils.error(res, ErrorCodes.USER_NOT_FOUND);
-    }
-
-    const user = userResult.data;
-
-    console.log('Step 1: Verifying 2 ADA transaction from sender wallet...');
-    // Verify 2 ADA transaction from the sender wallet to the script address
-    const hasValidDeposit = await verify2AdaDeposit(senderWalletAddress);
-
-    if (!hasValidDeposit) {
-      console.log('No valid 2 ADA deposit found');
-      return ResponseUtils.error(res, ErrorCodes.DEPOSIT_NOT_FOUND, {
-        message: 'No valid 2 ADA deposit found from this wallet address'
-      });
-    }
-
-    console.log('Step 2: Creating signup transaction with user data...');
-    // Create the signup transaction with user's commitment data
-    const commitmentData = {
-      phoneHash: user.phoneHash,
-      biometricHash: user.biometricHash || null,
-      passkeyHash: user.passkeyHash || null
-    };
-
-    const txHash = await signupTxBuilder(senderWalletAddress, commitmentData);
-    console.log('Signup transaction created, txHash:', txHash);
-
-    console.log('Step 3: Updating user with transaction details...');
-    // Update user with sender wallet and transaction hash
-    const updateResult = await storageService.updateUser(userId, {
-      senderWalletAddress,
-      txHash,
-      verified: true
-    });
-
-    if (!updateResult.success) {
-      console.log('Failed to update user:', updateResult.error);
-      return ResponseUtils.error(res, ErrorCodes.USER_UPDATE_FAILED, {
-        message: updateResult.error
-      });
-    }
-
-    console.log('User updated successfully, storage used:', updateResult.storageUsed);
-
-    console.log('Step 4: Initiating refund process...');
-    // Note: The actual refund will be handled by the auto-refund monitor
-    // which detects the UTXO and processes the refund automatically
-
-    console.log('=== DEPOSIT VERIFICATION SUCCESS ===');
-    return ResponseUtils.success(res, SuccessCodes.DEPOSIT_VERIFIED, {
-      message: 'Deposit verified successfully. Refund will be processed automatically.',
-      txHash,
-      senderWalletAddress
-    });
-  } catch (error) {
-    console.error('=== DEPOSIT VERIFICATION ERROR ===');
-    console.error('Error:', error);
-    console.error('=== END DEPOSIT VERIFICATION ERROR ===');
-
-    return ResponseUtils.error(res, ErrorCodes.SERVER_ERROR, {
-      message: error.message
-    });
-  }
+router.post('/verify-deposit', verifyToken, (_req, res) => {
+  return res.status(410).json({
+    success: false,
+    message: 'Legacy plain-ADA deposits are disabled; use only a tested inline-datum, owner-signed flow.'
+  });
 });
 
 /**
@@ -1872,6 +1780,44 @@ router.post('/verify', async (req, res) => {
     }
   } catch (error) {
     console.error('Token verification error:', error);
+    return ResponseUtils.error(res, ErrorCodes.SERVER_ERROR);
+  }
+});
+
+/**
+ * @route GET /api/auth/identity-status/:userId
+ * @desc Has the user's identity commitment landed on Midnight yet? Signup
+ *       queues the on-chain registration and returns immediately; the mobile
+ *       app polls this until `state` is `registered`.
+ *       Response: { state: 'pending' | 'registered' | 'failed' | 'unknown', onChain, queuedAt?, completedAt?, error? }
+ * @access Private
+ */
+router.get('/identity-status/:userId', verifyToken, async (req, res) => {
+  try {
+    const { userId } = req.params;
+    if (!userId) return ResponseUtils.error(res, ErrorCodes.IDENTIFIER_REQUIRED);
+
+    // In-process queue status (fast; lost on restart) ...
+    const queued = getIdentityRegistrationStatus(userId);
+    // ... reconciled with the chain, which is the source of truth.
+    let onChain = false;
+    try {
+      onChain = (await checkIdentityRegisteredForUser(userId)).registered === true;
+    } catch (chainErr) {
+      console.error('identity-status: on-chain check failed:', chainErr?.message ?? chainErr);
+    }
+
+    const state = onChain ? 'registered' : (queued?.state ?? 'unknown');
+    return ResponseUtils.success(res, SuccessCodes.DATA_RETRIEVED, {
+      userId,
+      state,
+      onChain,
+      queuedAt: queued?.queuedAt,
+      completedAt: queued?.completedAt,
+      error: queued?.state === 'failed' ? queued.error : undefined
+    });
+  } catch (error) {
+    console.error('identity-status error:', error);
     return ResponseUtils.error(res, ErrorCodes.SERVER_ERROR);
   }
 });

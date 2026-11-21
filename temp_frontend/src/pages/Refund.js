@@ -8,34 +8,45 @@ const Refund = () => {
   const [utxos, setUtxos] = useState([]);
   const [selectedUtxo, setSelectedUtxo] = useState(null);
   const [refundAddress, setRefundAddress] = useState('');
+  const [cardanoWallet, setCardanoWallet] = useState(null);
+  const [walletNames, setWalletNames] = useState([]);
+  const [selectedWalletName, setSelectedWalletName] = useState('');
   const [loading, setLoading] = useState(false);
-  const [fetchingUtxos, setFetchingUtxos] = useState(true);
+  const [fetchingUtxos, setFetchingUtxos] = useState(false);
   const [alert, setAlert] = useState({ type: '', message: '' });
   // eslint-disable-next-line no-unused-vars
   const { currentUser } = useContext(AuthContext);
 
   // Fetch user's UTXOs on component mount
   useEffect(() => {
-    const fetchUserUtxos = async () => {
-      try {
-        const response = await apiService.getUserUtxos();
-        setUtxos(response.data);
-      } catch (error) {
-        console.error('Error fetching UTXOs:', error);
-        setAlert({
-          type: 'danger',
-          message: 'Failed to fetch your UTXOs. Please try again.'
-        });
-      } finally {
-        setFetchingUtxos(false);
-      }
-    };
-
-    fetchUserUtxos();
+    const installedWallets = Object.keys(window.cardano || {}).filter(
+      (name) => typeof window.cardano[name]?.enable === 'function'
+    );
+    setWalletNames(installedWallets);
+    if (installedWallets.length === 1) setSelectedWalletName(installedWallets[0]);
   }, []);
 
-  const handleRefundAddressChange = (e) => {
-    setRefundAddress(e.target.value);
+  const connectCardanoWallet = async () => {
+    try {
+      const extension = window.cardano?.[selectedWalletName];
+      if (!extension?.enable) throw new Error('Choose an installed Cardano wallet first');
+      const walletApi = await extension.enable();
+      const addresses = await walletApi.getUsedAddresses();
+      if (!addresses?.length) throw new Error('The connected wallet has no used payment address');
+      setCardanoWallet(walletApi);
+      setRefundAddress(addresses[0]);
+      setFetchingUtxos(true);
+      const response = await apiService.getUserUtxos(addresses[0]);
+      setUtxos(response.data?.data || response.data || []);
+      setAlert({ type: 'success', message: `Connected to ${selectedWalletName}. Sign the refund in your wallet to authorize it.` });
+    } catch (error) {
+      setCardanoWallet(null);
+      setRefundAddress('');
+      setUtxos([]);
+      setAlert({ type: 'danger', message: error.message || 'Could not connect to Cardano wallet' });
+    } finally {
+      setFetchingUtxos(false);
+    }
   };
 
   const handleUtxoSelect = (utxo) => {
@@ -43,10 +54,10 @@ const Refund = () => {
   };
 
   const handleRefund = async () => {
-    if (!selectedUtxo || !refundAddress) {
+    if (!selectedUtxo || !refundAddress || !cardanoWallet) {
       setAlert({
         type: 'danger',
-        message: 'Please select a UTXO and enter a refund address'
+        message: 'Select a UTXO and connect the Cardano wallet recorded in its datum'
       });
       return;
     }
@@ -55,29 +66,18 @@ const Refund = () => {
     setAlert({ type: '', message: '' });
 
     try {
-      // Create a mock ZK proof for demo purposes
-      const mockZkProof = {
-        proof: 'mock-zk-proof-data',
-        publicInputs: {
-          commitment: 'mock-commitment-hash'
-        },
-        isValid: true
-      };
-
-      // Call refund API
       const response = await apiService.refund({
         utxo: {
           txHash: selectedUtxo.txHash,
           outputIndex: selectedUtxo.outputIndex
         },
-        ownerAddress: refundAddress,
-        zkProof: mockZkProof
-      });
+        ownerAddress: refundAddress
+      }, cardanoWallet);
+      const txHash = response.data?.data?.txHash || response.data?.txHash;
 
-      // Handle successful refund
       setAlert({
         type: 'success',
-        message: `Refund issued successfully! Transaction hash: ${response.data.txHash}`
+        message: `Owner-signed refund confirmed. Transaction hash: ${txHash}`
       });
 
       // Remove the refunded UTXO from the list
@@ -86,13 +86,12 @@ const Refund = () => {
         utxo.outputIndex !== selectedUtxo.outputIndex
       ));
       setSelectedUtxo(null);
-      setRefundAddress('');
 
     } catch (error) {
       console.error('Refund error:', error);
       setAlert({
         type: 'danger',
-        message: error.response?.data?.error || 'Failed to issue refund. Please try again.'
+        message: error.response?.data?.message || error.message || 'Failed to issue refund. Please try again.'
       });
     } finally {
       setLoading(false);
@@ -104,23 +103,42 @@ const Refund = () => {
       <h1>Refund UTXOs</h1>
       <Alert type={alert.type} message={alert.message} />
 
-      {fetchingUtxos ? (
-        <div>
-          <p>Loading your UTXOs...</p>
-          <Spinner />
-        </div>
-      ) : utxos.length === 0 ? (
-        <p>You don't have any UTXOs available for refund.</p>
-      ) : (
+      <div className="form-group">
+        <label htmlFor="cardanoWallet">Owner Cardano Wallet</label>
+        <select
+          id="cardanoWallet"
+          value={selectedWalletName}
+          onChange={(event) => {
+            setSelectedWalletName(event.target.value);
+            setCardanoWallet(null);
+            setRefundAddress('');
+            setUtxos([]);
+          }}
+          disabled={loading}
+        >
+          <option value="">Choose a wallet</option>
+          {walletNames.map((name) => <option key={name} value={name}>{name}</option>)}
+        </select>
+        <button type="button" onClick={connectCardanoWallet} disabled={!selectedWalletName || loading}>
+          {cardanoWallet ? 'Reconnect Wallet' : 'Connect Wallet'}
+        </button>
+        {refundAddress && <p>Connected owner address: {refundAddress.slice(0, 18)}...</p>}
+      </div>
+
+      {fetchingUtxos && <div><p>Loading your script UTXOs...</p><Spinner /></div>}
+      {!fetchingUtxos && !cardanoWallet && <p>Connect the Cardano wallet recorded in your account to load refundable UTXOs.</p>}
+      {!fetchingUtxos && cardanoWallet && utxos.length === 0 && <p>No refundable script UTXOs were found for this wallet.</p>}
+
+      {!fetchingUtxos && utxos.length > 0 && (
         <>
           <h2>Select a UTXO to Refund</h2>
           <div style={{ marginBottom: '20px' }}>
             {utxos.map((utxo, index) => (
-              <div 
+              <div
                 key={`${utxo.txHash}-${utxo.outputIndex}`}
-                className="card" 
-                style={{ 
-                  padding: '10px', 
+                className="card"
+                style={{
+                  padding: '10px',
                   marginBottom: '10px',
                   cursor: 'pointer',
                   backgroundColor: selectedUtxo === utxo ? '#e6f7ff' : 'white'
@@ -131,30 +149,16 @@ const Refund = () => {
                 <p><strong>Transaction Hash:</strong> {utxo.txHash.substring(0, 15)}...</p>
                 <p><strong>Output Index:</strong> {utxo.outputIndex}</p>
                 <p><strong>Amount:</strong> {utxo.amount || 'N/A'} ADA</p>
-                <p><strong>Refunded:</strong> {utxo.refunded ? 'Yes' : 'No'}</p>
               </div>
             ))}
           </div>
 
-          <div className="form-group">
-            <label htmlFor="refundAddress">Refund Address</label>
-            <input
-              type="text"
-              id="refundAddress"
-              value={refundAddress}
-              onChange={handleRefundAddressChange}
-              placeholder="addr_test1..."
-              required
-            />
-          </div>
-
-          <button 
-            onClick={handleRefund} 
-            disabled={loading || !selectedUtxo || !refundAddress}
+          <button
+            onClick={handleRefund}
+            disabled={loading || !selectedUtxo || !refundAddress || !cardanoWallet}
           >
             {loading ? 'Processing Refund...' : 'Issue Refund'}
           </button>
-          
           {loading && <Spinner size="small" />}
         </>
       )}

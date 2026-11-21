@@ -315,7 +315,13 @@ router.post('/initiate',
           break;
           
         case 'onchain_proof':
-          const depositAddress = process.env.RECOVERY_DEPOSIT_ADDRESS || process.env.DEPOSIT_ADDRESS;
+          const depositAddress = process.env.RECOVERY_DEPOSIT_ADDRESS;
+          if (process.env.ENABLE_CARDANO_DEPOSITS !== "true" || !depositAddress) {
+            return res.status(503).json({
+              success: false,
+              message: 'On-chain recovery is disabled until a dedicated recovery address and verification flow are configured'
+            });
+          }
           res.json({
             success: true,
             message: 'Send transaction from your registered wallet to prove ownership',

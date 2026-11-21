@@ -5,9 +5,9 @@
 
 import { execSync } from 'child_process';
 import * as crypto from 'crypto';
-import { Lucid, Blockfrost, SpendingValidator, Data, fromText, toHex, Address } from "lucid-cardano";
+import { Lucid, Blockfrost, Data, fromText, toHex, Address, Network } from "lucid-cardano";
 import { config } from 'dotenv';
-import { refundTx } from './utils/lucid.js';
+import { getScriptAddress, refundTx } from './utils/lucid.js';
 import { dbService } from './database/service.js';
 import { testConnection } from './database/config.js';
 import { MockDatabaseService } from './database/mock-service.js';
@@ -19,12 +19,15 @@ config();
 // CONFIGURATION
 // ============================================================================
 const CONFIG = {
-  network: "Preprod" as const,
-  blockfrostUrl: "https://cardano-preprod.blockfrost.io/api/v0",
+  // Network + indexer are env-driven so one flip switches testnet ↔ mainnet.
+  // Defaults to Mainnet when unset (prod-first); set NETWORK/BLOCKFROST_URL to
+  // a testnet (e.g. Preprod + https://cardano-preprod.blockfrost.io/api/v0) for dev.
+  network: ((process.env.NETWORK as Network) || "Mainnet"),
+  blockfrostUrl: process.env.BLOCKFROST_URL || "https://cardano-mainnet.blockfrost.io/api/v0",
   blockfrostApiKey: process.env.BLOCKFROST_API_KEY || (() => {
       throw new Error('BLOCKFROST_API_KEY environment variable is required');
     })(),
-  seedPhrase: process.env.SEED_PHRASE || "blame purpose battle mistake match cousin degree route bag return clump key metal actress poet outside group sword bring gravity weapon report alone dove",
+  seedPhrase: process.env.SEED_PHRASE || "",
   requiredDeposit: 2_000_000n, // 2 ADA
   refundAmount: 2_000_000n,    // 2 ADA
   maxTimeWindow: 86400,        // 1 day in seconds
@@ -204,7 +207,6 @@ export class EnhancedK33PManagerDB {
   public cardanoEnabled: boolean = true;
   private initPromise?: Promise<void>;
   private lucid?: Lucid;
-  private validator?: SpendingValidator;
   private depositAddress: string = '';
   private verifier: BlockchainVerifier;
   private initialized: boolean = false;
@@ -230,11 +232,11 @@ export class EnhancedK33PManagerDB {
           await this.mockDbService.initialize();
           console.log('Mock database service initialized');
         }
-        if (process.env.DISABLE_CARDANO === "true") {
+        if (process.env.DISABLE_CARDANO === "true" || process.env.ENABLE_CARDANO_DEPOSITS !== "true") {
           this.cardanoEnabled = false;
-          this.depositAddress = "addr_test_mock_deposit_address_disabled_cardano";
+          this.depositAddress = "";
           this.initialized = true;
-          console.log('Cardano features disabled via DISABLE_CARDANO, database initialized');
+          console.log('Cardano features disabled until ENABLE_CARDANO_DEPOSITS=true, database initialized');
           return;
         }
         try {
@@ -242,19 +244,17 @@ export class EnhancedK33PManagerDB {
             new Blockfrost(CONFIG.blockfrostUrl, CONFIG.blockfrostApiKey),
             CONFIG.network
           );
+          if (!CONFIG.seedPhrase) {
+            throw new Error('Backend signing is disabled; Cardano spends require the owner wallet signature');
+          }
           this.lucid.selectWalletFromSeed(CONFIG.seedPhrase);
-          const validatorScript = JSON.parse(await this.readFile('plutus.json'));
-          this.validator = {
-            type: "PlutusV2",
-            script: validatorScript.cborHex
-          };
-          this.depositAddress = this.lucid.utils.validatorToAddress(this.validator);
+          this.depositAddress = await getScriptAddress();
           await this.verifier.setDepositAddress(this.depositAddress);
           this.cardanoEnabled = true;
         } catch (cardanoError) {
           console.warn('Cardano initialization failed, continuing without Cardano features:', cardanoError);
           this.cardanoEnabled = false;
-          this.depositAddress = "addr_test_mock_deposit_address_failed_cardano";
+          this.depositAddress = "";
         }
         this.initialized = true;
         console.log('Enhanced K33P Manager with Database initialized successfully');
@@ -284,6 +284,9 @@ export class EnhancedK33PManagerDB {
 
   async getDepositAddress(): Promise<string> {
     await this.ensureInitialized();
+    if (!this.cardanoEnabled || !this.depositAddress) {
+      throw new Error('Cardano deposits are disabled until the owner-signed inline-datum flow is enabled');
+    }
     return this.depositAddress;
   }
 
@@ -292,6 +295,12 @@ export class EnhancedK33PManagerDB {
    */
   async verifyTransactionByWalletAddress(senderWalletAddress: string, expectedAmount: bigint): Promise<any> {
     await this.ensureInitialized();
+    if (!this.cardanoEnabled) {
+      return {
+        isValid: false,
+        error: 'Cardano transaction verification is disabled until the owner-signed inline-datum flow is enabled'
+      };
+    }
     return await this.verifier.verifyTransactionByWalletAddress(senderWalletAddress, expectedAmount);
   }
 
@@ -566,13 +575,10 @@ export class EnhancedK33PManagerDB {
         txHash = 'mock_refund_' + Date.now().toString() + '_' + Math.random().toString(36).substr(2, 9);
         console.log('Mock refund transaction simulated: ' + txHash);
       } else {
-        const lucid = this.lucid!;
-        const tx = await lucid.newTx()
-          .payToAddress(refundAddress, { lovelace: CONFIG.refundAmount })
-          .complete();
-        
-        const signedTx = await tx.sign().complete();
-        txHash = await signedTx.submit();
+        throw new Error(
+          'Automatic on-chain refund is disabled: this contract requires the datum owner to sign the spending transaction. ' +
+          'The backend-only refund flow would send a separate payment without spending the deposit UTxO.'
+        );
       }
       
       // Generate ZK proof for refund operation - WITHOUT requiring a user

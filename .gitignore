@@ -13,3 +13,11 @@ docs/
 .env.*.local
 backend/.env
 backend/.env.*
+!backend/.env.example
+
+# Never track wallet secrets or local environment files
+*.skey
+*.vkey
+**/.env
+**/.env.*
+!**/.env.example

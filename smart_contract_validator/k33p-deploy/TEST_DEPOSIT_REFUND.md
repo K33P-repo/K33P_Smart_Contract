@@ -1,134 +1,64 @@
-# K33P Smart Contract Deposit and Refund Testing
+# K33P Plutus V3 Preprod Test
 
-This document provides instructions for testing the deposit and refund functionality of the K33P Smart Contract using the `test-deposit-refund.ts` script.
+Cardano spending validators are addressed by their script hash; they do not need
+an EVM-style deployment transaction. The address command is offline:
 
-## Overview
-
-The test script simulates the following processes:
-
-1. **Deposit Test**: Sends 2 ADA to the smart contract with user identity data in the datum
-2. **Refund Test**: Retrieves the deposited funds from the smart contract back to the user's wallet
-
-These tests validate that the smart contract correctly handles the deposit and refund logic as defined in the `validate_signup_refund` function in the Aiken validator.
-
-## Prerequisites
-
-Before running the tests, ensure you have:
-
-1. Node.js v18+ installed
-2. A Blockfrost API key for the Cardano Preprod testnet
-3. The private keys for both the test wallet and backend wallet
-4. Sufficient test ADA in your test wallet (at least 5 ADA)
-
-## Configuration
-
-1. Make sure your `.env` file is properly configured with:
-
-```
-BLOCKFROST_API_KEY=your_blockfrost_api_key
-NETWORK=Preprod
+```sh
+NETWORK=Mainnet npm run deploy:address
 ```
 
-2. Ensure the following files exist:
-   - `../../payment.skey` - Private key for the test wallet
-   - `../../backend.skey` - Private key for the backend wallet
-   - `../plutus.json` - Compiled Plutus script
+That command only derives and verifies the address. It does not send ADA or
+publish a reference script.
 
-## Running the Tests
+## Build the current validator
 
-You can run the tests in three different ways:
+From `smart_contract_validator/`, run `aiken build` after changing
+`validators/combined_validator.ak`. Use the newly generated `plutus.json`; any
+validator source change changes the script hash and therefore the address.
 
-### 1. Run Both Deposit and Refund Tests
+## Preprod round-trip test
 
-```bash
-npm run test:deposit-refund
+Run from `smart_contract_validator/k33p-deploy/` in WSL. Create `.env` from
+`.env.example` and set a **Preprod-only** Blockfrost key and a funded Preprod
+test-wallet mnemonic. A new round trip requires at least 10 test ADA. After
+deposit, the refund requires two distinct ADA-only wallet UTxOs: at least 3 ADA
+for fees and 5 ADA for collateral. If the faucet gives one large UTxO, request
+another faucet output to the same wallet.
+
+```sh
+NETWORK=Preprod CONFIRM_PREPROD=submit npm run test:deposit-refund
 ```
 
-This will:
-- Create a deposit transaction
-- Wait 60 seconds for confirmation
-- Create a refund transaction
+This deliberately submits a 2 ADA test deposit and then spends it back to the
+same wallet using the Plutus V3 validator. It refuses to run unless the network
+is exactly Preprod and `CONFIRM_PREPROD=submit` is explicitly set. Never use a
+Mainnet key or Mainnet wallet for this test.
 
-### 2. Run Only the Deposit Test
+If the deposit is confirmed but refund submission fails, reuse that deposit
+instead of depositing another 2 ADA. Set `PREPROD_DEPOSIT_TX` to the printed
+deposit transaction hash when rerunning the same command; the script verifies
+the inline datum belongs to the configured test wallet and will not create a
+new deposit while a matching test UTxO remains unspent.
 
-```bash
-npm run test:deposit
-```
+The test deposit uses the refundable escrow datum, not `SignupDatum`; it does
+not prove or register a K33P identity and does not verify a ZK proof. The app's
+Cardano deposit flag must remain false until this complete round trip passes.
 
-This will create a deposit transaction and save the details to `deposit-details.json`.
+## Mainnet readiness
 
-### 3. Run Only the Refund Test
+The current artifact is Plutus V3, hash
+`c9121fbe65082a02e7267fe2bf3d1f4d51bfbe84bd8505c70d3b6f91`, 2,204 bytes.
+Its Mainnet address is
+`addr1w8y3y8a7v5yz5qh8yel790earax4r0a7sj7c2pw8p5aklyg84uu0s`.
+`NETWORK=Mainnet npm run deploy:address` verifies these values offline; it does
+not publish a reference script or submit a Mainnet transaction.
 
-```bash
-npm run test:refund
-```
-
-This will read the deposit details from `deposit-details.json` and create a refund transaction.
-
-## Test Output
-
-The test script will output detailed information about each transaction, including:
-
-- Transaction hash
-- Script address
-- Wallet address
-- Amount deposited/refunded
-- Links to view the transactions on Cardanoscan
-
-The script also saves transaction details to:
-- `deposit-details.json` - Details of the deposit transaction
-- `refund-details.json` - Details of the refund transaction
-
-## Troubleshooting
-
-### Common Issues
-
-1. **"BLOCKFROST_API_KEY not set in environment"**
-   - Ensure your `.env` file contains a valid Blockfrost API key
-
-2. **"Private key file not found"**
-   - Check that the payment.skey and backend.skey files exist in the correct locations
-
-3. **"UTXO from deposit transaction not found"**
-   - The deposit transaction may not be confirmed yet. Wait longer before running the refund test
-   - The UTXO may have already been spent. Check if a refund has already been processed
-
-4. **"No deposit details found"**
-   - Run the deposit test first before running the refund test
-
-## Smart Contract Validation
-
-The test validates the following conditions from the smart contract:
-
-```aiken
-// ✨ SIGNUP REFUND VALIDATION
-fn validate_signup_refund(tx: Transaction, wallet: Address) -> Bool {
-  let paid_input =
-    list.any(
-      tx.inputs,
-      fn(input) {
-        input.output.address == wallet && get_lovelace_amount(input.output) >= refund_amount
-      },
-    )
-
-  let refunded_output =
-    list.any(
-      tx.outputs,
-      fn(output) {
-        output.address == wallet && get_lovelace_amount(output) == refund_amount
-      },
-    )
-
-  paid_input && refunded_output
-}
-```
-
-This ensures that:
-1. The transaction includes an input from the user's wallet with at least the refund amount
-2. The transaction includes an output to the user's wallet with exactly the refund amount
-
-## Security Considerations
-
-- The test script uses private keys. Never use production keys in test environments.
-- The script is designed for the Preprod testnet only. Do not use on mainnet.
-- The test deposits a small amount (2 ADA). Adjust as needed but keep it minimal for testing.
+The CLI Preprod escrow round trip has passed for this artifact. Before enabling
+Mainnet deposits, the team must still rotate credentials previously exposed in
+the repository, test the app's browser/CIP-30 flow on an isolated Preprod
+service, and decide how identity/ZK proofs are actually verified. The current
+escrow datum is not an identity signup and the validator only checks proof
+length; it does not cryptographically verify a proof. Keep
+`ENABLE_CARDANO_DEPOSITS=false` in Mainnet until those gates are complete.
+Operator-only and automatic refunds remain disabled; the owner must sign a
+refund with CIP-30.
